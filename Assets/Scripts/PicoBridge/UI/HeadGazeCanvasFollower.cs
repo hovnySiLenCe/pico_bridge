@@ -16,10 +16,45 @@ namespace PicoBridge.UI
         [SerializeField] private float followSpeed = 10f;
         [SerializeField] private bool keepWorldUp = true;
 
+        private Vector3 _baseScale;
+        private bool _hasBaseScale;
+        private float _scaleFactor = 1f;
+
         public bool FollowHeadGaze
         {
             get => followHeadGaze;
             set => followHeadGaze = value;
+        }
+
+        public float Distance
+        {
+            get => distance;
+            set => distance = Mathf.Max(0.1f, value);
+        }
+
+        /// <summary>Size of the canvas relative to the scene's (1 = as built).</summary>
+        public float ScaleFactor
+        {
+            get => _scaleFactor;
+            set
+            {
+                CaptureBaseScale();
+                _scaleFactor = Mathf.Max(0.05f, value);
+                transform.localScale = _baseScale * _scaleFactor;
+            }
+        }
+
+        private void Awake()
+        {
+            CaptureBaseScale();
+        }
+
+        private void CaptureBaseScale()
+        {
+            if (_hasBaseScale)
+                return;
+            _baseScale = transform.localScale;
+            _hasBaseScale = true;
         }
 
         private void LateUpdate()

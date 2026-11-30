@@ -43,6 +43,9 @@ namespace PicoBridge
         private PicoTrackingCollector _collector;
 #endif
         private WebRtcCameraReceiver _webRtcCamera;
+        private PicoBridge.UI.PicoBridgeHud _hud;
+        private int _videoWidth = 1280;
+        private int _videoHeight = 720;
         private float _trackingInterval;
         private float _trackingTimer;
         private bool _autoConnected;
@@ -56,6 +59,9 @@ namespace PicoBridge
         public bool IsConnected => _tcp != null && _tcp.State == SocketState.Working;
         public bool AllowPcVideoPreview => allowPcVideoPreview;
         public bool AutoRequestPcVideoPreview => autoRequestPcVideoPreview;
+        /// <summary>Video size requested from the PC (PanelLayout can change it; the preview then restarts).</summary>
+        public int VideoWidth => _videoWidth;
+        public int VideoHeight => _videoHeight;
 
         private void Awake()
         {
@@ -78,6 +84,7 @@ namespace PicoBridge
 
             // Camera preview
             _webRtcCamera = gameObject.AddComponent<WebRtcCameraReceiver>();
+            _hud = gameObject.AddComponent<PicoBridge.UI.PicoBridgeHud>();
 
 #if !UNITY_EDITOR
             _collector = new PicoTrackingCollector();
@@ -236,6 +243,16 @@ namespace PicoBridge
                 HandleHaptic(json);
                 return;
             }
+            if (functionName == "Notice")
+            {
+                HandleNotice(json);
+                return;
+            }
+            if (functionName == "PanelLayout")
+            {
+                HandlePanelLayout(json);
+                return;
+            }
             if (functionName == "WebRtcOffer" || functionName == "WebRtcIceCandidate")
                 _webRtcCamera?.HandleFunction(functionName, json);
         }
@@ -264,6 +281,52 @@ namespace PicoBridge
                 duration = 0;
             }
             PXR_Input.SendHapticImpulse(target, amplitude, duration, frequency);
+        }
+
+        /// <summary>
+        /// PC -> text over the video: {"functionName": "Notice", "value": {"slot": "status|flash",
+        /// "text": "...", "level": "info|warn|error", "duration_ms": n}}. Empty text or 0 ms hides it.
+        /// </summary>
+        private void HandleNotice(string json)
+        {
+            string slot = ExtractString(json, "slot");
+            string level = ExtractString(json, "level");
+            float duration = Mathf.Clamp(ExtractFloat(json, "duration_ms") ?? 3000f, 0f, 600000f) / 1000f;
+            _hud?.Show(slot == "flash" ? "flash" : "status", ExtractString(json, "text"), level, duration);
+        }
+
+        /// <summary>
+        /// PC -> panel size and video size: {"functionName": "PanelLayout", "value": {"scale": 1.5,
+        /// "distance_m": 1.2, "video_width": 1280, "video_height": 720}} (every field optional).
+        /// scale multiplies the panel's size from the scene; a new video size restarts the preview.
+        /// </summary>
+        private void HandlePanelLayout(string json)
+        {
+            float? scale = ExtractFloat(json, "scale");
+            float? distance = ExtractFloat(json, "distance_m");
+            var follower = FindObjectOfType<PicoBridge.UI.HeadGazeCanvasFollower>();
+            if (follower != null)
+            {
+                if (scale.HasValue)
+                    follower.ScaleFactor = Mathf.Clamp(scale.Value, 0.3f, 4f);
+                if (distance.HasValue)
+                    follower.Distance = Mathf.Clamp(distance.Value, 0.3f, 5f);
+            }
+
+            float? width = ExtractFloat(json, "video_width");
+            float? height = ExtractFloat(json, "video_height");
+            if (width.HasValue && height.HasValue)
+            {
+                // Even sizes (yuv420p), within what the decoder and the panel texture handle well.
+                int w = Mathf.Clamp(Mathf.RoundToInt(width.Value / 2f) * 2, 320, 3840);
+                int h = Mathf.Clamp(Mathf.RoundToInt(height.Value / 2f) * 2, 180, 2160);
+                if (w != _videoWidth || h != _videoHeight)
+                {
+                    Debug.Log($"[PicoBridge] Video size {_videoWidth}x{_videoHeight} -> {w}x{h}");
+                    _videoWidth = w;
+                    _videoHeight = h;  // the panel controller requests the preview again at this size
+                }
+            }
         }
 
         private static float? ExtractFloat(string json, string key)

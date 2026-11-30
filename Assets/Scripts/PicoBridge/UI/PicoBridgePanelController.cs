@@ -14,6 +14,7 @@ namespace PicoBridge.UI
 
         private float _refreshTimer;
         private bool _cameraPreviewRequested;
+        private Vector2Int _requestedVideoSize;
         private bool _cameraSignalVisible;
         private bool _hasExpandedRect;
         private Vector2 _expandedAnchorMin;
@@ -133,11 +134,16 @@ namespace PicoBridge.UI
                 return;
             }
 
-            if (_cameraPreviewRequested && !manager.WebRtcCamera.ShouldRetry)
+            var size = new Vector2Int(manager.VideoWidth, manager.VideoHeight);
+            bool resized = _cameraPreviewRequested && size != _requestedVideoSize;
+            if (_cameraPreviewRequested && !resized && !manager.WebRtcCamera.ShouldRetry)
                 return;
 
             _cameraPreviewRequested = true;
-            manager.WebRtcCamera.StartPreview(manager.TcpClient, 1280, 720, 30, 8 * 1024 * 1024);
+            _requestedVideoSize = size;
+            // Bitrate scales with the pixel count: 8 Mbit/s at 1280x720.
+            int bitrate = Mathf.RoundToInt(8f * 1024f * 1024f * size.x * size.y / (1280f * 720f));
+            manager.WebRtcCamera.StartPreview(manager.TcpClient, size.x, size.y, 30, bitrate);
         }
 
         private void RefreshAll()
