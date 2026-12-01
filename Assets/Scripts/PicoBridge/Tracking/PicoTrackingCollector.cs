@@ -136,6 +136,9 @@ namespace PicoBridge.Tracking
                 _sb.Append($",\"menuButton\":{BoolStr(menuButton)}");
             }
 
+            // The ray rests on a panel button (Fixed / Follow): the PC ignores this controller.
+            _sb.Append($",\"uiHover\":{BoolStr(PicoBridge.UI.UiHover.IsHovering(side))}");
+
             _sb.Append('}');
         }
 

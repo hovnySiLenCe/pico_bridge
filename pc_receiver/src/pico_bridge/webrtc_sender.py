@@ -18,6 +18,10 @@ log = logging.getLogger("pico_bridge.webrtc")
 
 SignalSender = Callable[[str, Any], Awaitable[None]]
 
+# Sane bounds for the bitrate the headset asks for (it scales 8 Mbit/s at 1280x720 by pixel count).
+_MIN_REQUEST_BITRATE = 500_000
+_MAX_REQUEST_BITRATE = 40_000_000
+
 try:  # Keep unit tests importable before optional runtime deps are installed.
     from aiortc import VideoStreamTrack as _VideoStreamTrackBase
 except Exception:  # pragma: no cover - exercised only in environments without aiortc
@@ -200,6 +204,7 @@ class WebRtcVideoSender:
                 track = self._create_track(req)
                 self._track = track
                 pc.addTrack(track)
+                bitrate = _tune_encoding(pc, req.bitrate)
                 offer = await pc.createOffer()
                 await pc.setLocalDescription(offer)
                 local = pc.localDescription
@@ -208,7 +213,11 @@ class WebRtcVideoSender:
                 await self._stop_locked()
                 raise
 
-            log.info("WebRTC offer sent (%dx%d @%dfps)", req.width, req.height, req.fps)
+            if bitrate is None:
+                log.info("WebRTC offer sent (%dx%d @%dfps)", req.width, req.height, req.fps)
+            else:
+                log.info("WebRTC offer sent (%dx%d @%dfps, %.1f Mbit/s, H.264 preferred)",
+                         req.width, req.height, req.fps, bitrate / 1e6)
 
     def _create_track(self, req: CameraRequest) -> Any:
         if self._source == "frames":
@@ -230,7 +239,7 @@ class WebRtcVideoSender:
             except Exception:
                 await self._stop_locked()
                 raise
-            log.info("WebRTC answer applied")
+            log.info("WebRTC answer applied (codec %s)", answered_video_codec(desc["sdp"]) or "unknown")
 
     async def handle_ice_candidate(self, value: Any) -> None:
         async with self._lock:
@@ -282,6 +291,62 @@ class WebRtcVideoSender:
             except Exception as exc:  # pragma: no cover - defensive around native aiortc internals
                 log.debug("Ignoring WebRTC peer close error: %s", exc)
             log.info("WebRTC sender stopped")
+
+
+def _tune_encoding(pc: Any, bitrate: int) -> int | None:
+    """Pin the bitrate and prefer H.264; a failure only costs picture quality, never the video."""
+    try:
+        pinned = pin_encoder_bitrate(bitrate)
+        prefer_h264(pc)
+        return pinned
+    except Exception as exc:  # noqa: BLE001
+        log.warning("WebRTC encoder tuning skipped (aiortc defaults apply): %s", exc)
+        return None
+
+
+def pin_encoder_bitrate(bitrate: int) -> int:
+    """Make aiortc's video encoders run at the requested bitrate; returns the bitrate used.
+
+    Left alone they ignore the request: they start at their DEFAULT_BITRATE and follow the
+    receiver's REMB estimate clamped to [MIN_BITRATE, MAX_BITRATE] -- VP8 0.25-1.5 Mbit/s
+    starting at 0.5, H.264 0.5-3 Mbit/s starting at 1 -- far too little for a sharp 720p picture
+    (and the H.264 encoder restarts, with a key frame, whenever the estimate moves by 10 %). The
+    headset is on the local network, so the bitrate is pinned (module constants: the encoders
+    read them when created and on every REMB update).
+    """
+    from aiortc.codecs import h264, vpx
+
+    bitrate = int(min(max(int(bitrate), _MIN_REQUEST_BITRATE), _MAX_REQUEST_BITRATE))
+    for module in (h264, vpx):
+        module.DEFAULT_BITRATE = module.MIN_BITRATE = module.MAX_BITRATE = bitrate
+    return bitrate
+
+
+def prefer_h264(pc: Any) -> None:
+    """Offer H.264 before VP8 (aiortc's default order is VP8 first): at the same bitrate it
+    looks better, and the headset decodes it in hardware. VP8 stays as the fallback."""
+    from aiortc import RTCRtpSender
+
+    codecs = RTCRtpSender.getCapabilities("video").codecs
+    h264 = [c for c in codecs if c.mimeType.lower() == "video/h264"]
+    if not h264:
+        return
+    ordered = h264 + [c for c in codecs if c.mimeType.lower() != "video/h264"]
+    for transceiver in pc.getTransceivers():
+        if transceiver.kind == "video":
+            transceiver.setCodecPreferences(ordered)
+
+
+def answered_video_codec(sdp: str) -> str | None:
+    """The codec the answer picked for video (its first payload type), e.g. 'H264'."""
+    payload = None
+    for line in sdp.splitlines():
+        if line.startswith("m=video"):
+            fields = line.split()
+            payload = fields[3] if len(fields) > 3 else None
+        elif payload is not None and line.startswith(f"a=rtpmap:{payload} "):
+            return line.split(" ", 1)[1].split("/", 1)[0]
+    return None
 
 
 def _session_description_from_value(value: Any) -> dict[str, str]:

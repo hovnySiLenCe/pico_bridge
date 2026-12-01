@@ -242,3 +242,57 @@ class _FakeWriter:
 
     async def drain(self) -> None:
         pass
+
+
+def test_pin_encoder_bitrate_pins_aiortc_encoders_to_the_request(monkeypatch):
+    from aiortc.codecs import h264, vpx
+
+    from pico_bridge.webrtc_sender import pin_encoder_bitrate
+
+    for module in (h264, vpx):
+        for name in ("DEFAULT_BITRATE", "MIN_BITRATE", "MAX_BITRATE"):
+            monkeypatch.setattr(module, name, getattr(module, name))
+    assert pin_encoder_bitrate(8 * 1024 * 1024) == 8 * 1024 * 1024
+    encoder = h264.H264Encoder()
+    assert encoder.target_bitrate == 8 * 1024 * 1024
+    encoder.target_bitrate = 300_000  # a low REMB estimate no longer drags it down
+    assert encoder.target_bitrate == 8 * 1024 * 1024
+    assert vpx.MAX_BITRATE == 8 * 1024 * 1024
+    assert pin_encoder_bitrate(10) == 500_000  # out-of-range requests are clamped
+    assert pin_encoder_bitrate(10**9) == 40_000_000
+
+
+def test_offer_lists_h264_before_vp8():
+    import asyncio
+
+    from aiortc import RTCPeerConnection, VideoStreamTrack
+
+    from pico_bridge.webrtc_sender import prefer_h264
+
+    async def offer_codecs():
+        pc = RTCPeerConnection()
+        pc.addTrack(VideoStreamTrack())
+        prefer_h264(pc)
+        offer = await pc.createOffer()
+        await pc.close()
+        names = {}
+        order = []
+        for line in offer.sdp.splitlines():
+            if line.startswith("m=video"):
+                order = line.split()[3:]
+            elif line.startswith("a=rtpmap:"):
+                payload, rest = line[len("a=rtpmap:"):].split(" ", 1)
+                names[payload] = rest.split("/")[0]
+        return [names[p] for p in order if names[p] != "rtx"]
+
+    codecs = asyncio.run(offer_codecs())
+    assert codecs[0] == "H264" and "VP8" in codecs
+
+
+def test_answered_video_codec_reads_the_first_payload_type():
+    from pico_bridge.webrtc_sender import answered_video_codec
+
+    sdp = "v=0\r\nm=audio 9 RTP 111\r\na=rtpmap:111 opus/48000\r\nm=video 9 UDP/TLS/RTP/SAVPF 99 97\r\n" \
+          "a=rtpmap:97 VP8/90000\r\na=rtpmap:99 H264/90000\r\n"
+    assert answered_video_codec(sdp) == "H264"
+    assert answered_video_codec("v=0\r\n") is None

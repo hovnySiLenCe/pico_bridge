@@ -94,6 +94,7 @@ namespace PicoBridge
 
         private void Start()
         {
+            ApplySavedPanelLayout();
             ConfigurePassthroughRendering();
             ConfigureTrackingVisualGuards();
 #if UNITY_EDITOR
@@ -300,6 +301,35 @@ namespace PicoBridge
         /// "distance_m": 1.2, "video_width": 1280, "video_height": 720}} (every field optional).
         /// scale multiplies the panel's size from the scene; a new video size restarts the preview.
         /// </summary>
+        private const string PanelScalePrefKey = "PicoBridge.PanelScale";
+        private const string PanelDistancePrefKey = "PicoBridge.PanelDistance";
+
+        /// <summary>The panel size and distance the PC last asked for, from the start, so the panel
+        /// does not open small and then jump to the PC's size once it connects.</summary>
+        private void ApplySavedPanelLayout()
+        {
+            var follower = FindObjectOfType<PicoBridge.UI.HeadGazeCanvasFollower>();
+            if (follower == null)
+                return;
+            if (PlayerPrefs.HasKey(PanelScalePrefKey))
+                follower.ScaleFactor = Mathf.Clamp(PlayerPrefs.GetFloat(PanelScalePrefKey), 0.3f, 4f);
+            if (PlayerPrefs.HasKey(PanelDistancePrefKey))
+                follower.Distance = Mathf.Clamp(PlayerPrefs.GetFloat(PanelDistancePrefKey), 0.3f, 5f);
+        }
+
+        private static void SavePanelLayout(PicoBridge.UI.HeadGazeCanvasFollower follower)
+        {
+            bool changed = !PlayerPrefs.HasKey(PanelScalePrefKey) ||
+                           !Mathf.Approximately(PlayerPrefs.GetFloat(PanelScalePrefKey), follower.ScaleFactor) ||
+                           !PlayerPrefs.HasKey(PanelDistancePrefKey) ||
+                           !Mathf.Approximately(PlayerPrefs.GetFloat(PanelDistancePrefKey), follower.Distance);
+            if (!changed)
+                return;  // sent every 2 s: write only on a change
+            PlayerPrefs.SetFloat(PanelScalePrefKey, follower.ScaleFactor);
+            PlayerPrefs.SetFloat(PanelDistancePrefKey, follower.Distance);
+            PlayerPrefs.Save();
+        }
+
         private void HandlePanelLayout(string json)
         {
             float? scale = ExtractFloat(json, "scale");
@@ -311,6 +341,7 @@ namespace PicoBridge
                     follower.ScaleFactor = Mathf.Clamp(scale.Value, 0.3f, 4f);
                 if (distance.HasValue)
                     follower.Distance = Mathf.Clamp(distance.Value, 0.3f, 5f);
+                SavePanelLayout(follower);
             }
 
             float? width = ExtractFloat(json, "video_width");

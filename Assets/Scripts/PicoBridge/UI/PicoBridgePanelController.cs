@@ -1,6 +1,9 @@
 using PicoBridge.Network;
 using PicoBridge.Tracking;
+using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
+using UnityEngine.XR.Interaction.Toolkit;
 
 namespace PicoBridge.UI
 {
@@ -23,8 +26,16 @@ namespace PicoBridge.UI
         private Vector2 _expandedSizeDelta;
         private Vector2 _expandedAnchoredPosition;
         private float _extraContentHeight;
+        private HeadGazeCanvasFollower _follower;
+        private Button _followButton;
+        private TMP_Text _followLabel;
+        private XRRayInteractor[] _rays = new XRRayInteractor[0];
+        private float _nextRayLookup;
 
         private const float MinUiOpacity = 0.05f;
+        private const string FollowHeadPrefKey = "PicoBridge.PanelFollowHead";  // 0 = fixed in the world (default)
+        private static readonly Vector2 FollowButtonSize = new Vector2(96f, 34f);
+        private const float FollowButtonGap = 8f;
         private const float CollapseExpandedRotationZ = -90f;
         private const float CollapseCollapsedRotationZ = 90f;
         private static readonly Vector2 CollapsedAnchor = new Vector2(0.5f, 0f);
@@ -59,6 +70,7 @@ namespace PicoBridge.UI
             CaptureExpandedRect();
             ConfigureOpacityControl();
             ConfigureCollapseControl();
+            ConfigureFollowControl();
             ApplyCollapseState();
         }
 
@@ -70,6 +82,7 @@ namespace PicoBridge.UI
 
         private void OnDisable()
         {
+            UiHover.Left = UiHover.Right = false;
             if (_cameraPreviewRequested)
                 manager?.WebRtcCamera?.StopPreview();
 
@@ -82,6 +95,9 @@ namespace PicoBridge.UI
                 view.uiOpacitySlider.onValueChanged.RemoveListener(SetUiOpacity);
             if (view != null && view.collapseButton != null)
                 view.collapseButton.onClick.RemoveListener(ToggleCollapsed);
+            if (_followButton != null)
+                _followButton.onClick.RemoveListener(ToggleFollowHead);
+
         }
 
         private void Update()
@@ -91,6 +107,7 @@ namespace PicoBridge.UI
 
             EnableAutomaticTrackingStreams();
             UpdateAutomaticCameraPreview();
+            UpdateFollowButtonHover();
 
             _refreshTimer += Time.deltaTime;
             if (_refreshTimer < refreshInterval)
@@ -290,6 +307,118 @@ namespace PicoBridge.UI
 
             view.collapseButton.onClick.RemoveListener(ToggleCollapsed);
             view.collapseButton.onClick.AddListener(ToggleCollapsed);
+        }
+
+        /// <summary>
+        /// A "Fixed / Follow" button right of the collapse button (a copy of it, so it looks the
+        /// same and stays visible when collapsed): Fixed leaves the panel where it is in the world
+        /// (placed in front of the head once at start), Follow makes it follow the head again.
+        /// The choice is remembered.
+        /// </summary>
+        private void ConfigureFollowControl()
+        {
+            if (view == null || view.collapseButton == null)
+                return;
+            _follower = GetComponentInParent<HeadGazeCanvasFollower>();
+            if (_follower == null)
+                _follower = FindObjectOfType<HeadGazeCanvasFollower>();
+            if (_follower == null)
+                return;
+
+            _follower.FollowHeadGaze = PlayerPrefs.GetInt(FollowHeadPrefKey, 0) != 0;
+
+            var badge = (RectTransform)view.collapseButton.transform;
+            var copy = Instantiate(badge.gameObject, badge.parent, false);
+            copy.name = "FollowHeadBadge";
+            foreach (Transform child in copy.transform)
+                Destroy(child.gameObject);  // the collapse arrow
+            var rect = (RectTransform)copy.transform;
+            rect.sizeDelta = FollowButtonSize;
+            float offset = (badge.sizeDelta.x + FollowButtonSize.x) * 0.5f + FollowButtonGap;
+            rect.anchoredPosition = badge.anchoredPosition + new Vector2(offset, 0f);
+
+            var labelGo = new GameObject("Label", typeof(RectTransform));
+            labelGo.layer = copy.layer;
+            var labelRect = (RectTransform)labelGo.transform;
+            labelRect.SetParent(rect, false);
+            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMax = Vector2.one;
+            labelRect.offsetMin = Vector2.zero;
+            labelRect.offsetMax = Vector2.zero;
+            _followLabel = labelGo.AddComponent<TextMeshProUGUI>();
+            if (view.endpointText != null)
+            {
+                _followLabel.font = view.endpointText.font;
+                _followLabel.fontSharedMaterial = view.endpointText.fontSharedMaterial;
+            }
+            _followLabel.fontSize = 18f;
+            _followLabel.fontStyle = FontStyles.Bold;
+            _followLabel.alignment = TextAlignmentOptions.Center;
+            _followLabel.color = TextColor;
+            _followLabel.raycastTarget = false;
+
+            _followButton = copy.GetComponent<Button>();
+            _followButton.onClick = new Button.ButtonClickedEvent();
+            _followButton.onClick.AddListener(ToggleFollowHead);
+            RefreshFollowLabel();
+        }
+
+        /// <summary>
+        /// Which controller's ray rests on the Fixed / Follow button (UiHover, sent with that
+        /// controller's tracking data): the PC then ignores that controller for teleop, so aiming
+        /// at and clicking the button only works the button.
+        /// </summary>
+        private void UpdateFollowButtonHover()
+        {
+            bool left = false, right = false;
+            if (_followButton != null && _followButton.isActiveAndEnabled)
+            {
+                if (_rays.Length == 0 && Time.unscaledTime >= _nextRayLookup)
+                {
+                    _rays = FindObjectsOfType<XRRayInteractor>();
+                    _nextRayLookup = Time.unscaledTime + 1f;
+                }
+                var button = _followButton.transform;
+                foreach (var ray in _rays)
+                {
+                    if (ray == null || !ray.isActiveAndEnabled)
+                        continue;
+                    if (!ray.TryGetCurrentUIRaycastResult(out var hit) || hit.gameObject == null ||
+                        !hit.gameObject.transform.IsChildOf(button))
+                        continue;
+                    switch (UiHover.SideOf(ray.transform))
+                    {
+                        case UiHover.Side.Left: left = true; break;
+                        case UiHover.Side.Right: right = true; break;
+                        default: left = right = true; break;  // side unknown: hold both
+                    }
+                }
+            }
+            UiHover.Left = left;
+            UiHover.Right = right;
+        }
+
+        private void ToggleFollowHead()
+        {
+            if (_follower == null)
+                return;
+
+            _follower.FollowHeadGaze = !_follower.FollowHeadGaze;
+            SaveFollowChoice();
+        }
+
+        private void SaveFollowChoice()
+        {
+            PlayerPrefs.SetInt(FollowHeadPrefKey, _follower.FollowHeadGaze ? 1 : 0);
+            PlayerPrefs.Save();
+            RefreshFollowLabel();
+        }
+
+
+        private void RefreshFollowLabel()
+        {
+            if (_followLabel != null && _follower != null)
+                _followLabel.text = _follower.FollowHeadGaze ? "Follow" : "Fixed";
         }
 
         private void ToggleCollapsed()
