@@ -284,8 +284,8 @@ namespace PicoBridge
         }
 
         /// <summary>
-        /// PC -> text over the video: {"functionName": "Notice", "value": {"slot": "status|flash",
-        /// "text": "...", "level": "info|warn|error", "duration_ms": n}}. Empty text or 0 ms hides it.
+        /// PC -> teleop text in the panel below the video: {"functionName": "Notice", "value": {"slot": "status|flash",
+        /// "text": "...", "level": "info|warn|error", "duration_ms": n}}. Empty text or 0 ms clears it.
         /// </summary>
         private void HandleNotice(string json)
         {

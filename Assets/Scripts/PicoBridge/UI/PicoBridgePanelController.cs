@@ -22,6 +22,7 @@ namespace PicoBridge.UI
         private Vector2 _expandedPivot;
         private Vector2 _expandedSizeDelta;
         private Vector2 _expandedAnchoredPosition;
+        private float _extraContentHeight;
 
         private const float MinUiOpacity = 0.05f;
         private const float CollapseExpandedRotationZ = -90f;
@@ -319,9 +320,21 @@ namespace PicoBridge.UI
             if (uiCollapsed)
                 SetCollapsedRect(root);
             else if (_cameraSignalVisible)
-                RestoreExpandedRect(root);
+                RestoreExpandedRect(root, _extraContentHeight);
             else
-                SetCompactRect(root);
+                SetCompactRect(root, _extraContentHeight);
+        }
+
+        /// <summary>Height added to the panel for a row shown in its content (the teleop notices),
+        /// so the video keeps its size.</summary>
+        public void SetExtraContentHeight(float height)
+        {
+            height = Mathf.Max(0f, height);
+            if (Mathf.Approximately(height, _extraContentHeight))
+                return;
+
+            _extraContentHeight = height;
+            ApplyCollapseState();
         }
 
         private void CaptureExpandedRect()
@@ -338,7 +351,7 @@ namespace PicoBridge.UI
             _hasExpandedRect = true;
         }
 
-        private void RestoreExpandedRect(RectTransform rectTransform)
+        private void RestoreExpandedRect(RectTransform rectTransform, float extraHeight)
         {
             if (!_hasExpandedRect)
                 return;
@@ -346,7 +359,7 @@ namespace PicoBridge.UI
             rectTransform.anchorMin = _expandedAnchorMin;
             rectTransform.anchorMax = _expandedAnchorMax;
             rectTransform.pivot = _expandedPivot;
-            rectTransform.sizeDelta = _expandedSizeDelta;
+            rectTransform.sizeDelta = _expandedSizeDelta + new Vector2(0f, extraHeight);
             rectTransform.anchoredPosition = _expandedAnchoredPosition;
         }
 
@@ -359,13 +372,13 @@ namespace PicoBridge.UI
             rectTransform.sizeDelta = CollapsedSize;
         }
 
-        private static void SetCompactRect(RectTransform rectTransform)
+        private static void SetCompactRect(RectTransform rectTransform, float extraHeight)
         {
             rectTransform.anchorMin = CompactPanelAnchor;
             rectTransform.anchorMax = CompactPanelAnchor;
             rectTransform.pivot = CompactPanelAnchor;
             rectTransform.anchoredPosition = CompactPanelPosition;
-            rectTransform.sizeDelta = CompactPanelSize;
+            rectTransform.sizeDelta = CompactPanelSize + new Vector2(0f, extraHeight);
         }
     }
 }

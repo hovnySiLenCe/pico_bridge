@@ -1,165 +1,207 @@
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace PicoBridge.UI
 {
     /// <summary>
-    /// Text from the PC over the top of the video (or of the panel while there is no video):
-    /// a "status" line (refreshed by the PC, e.g. reach limits) and a "flash" line (one-off
-    /// messages). Each line hides when its duration runs out, so it vanishes when the PC stops.
-    /// Built at runtime (no scene or prefab change); uses Unity's dynamic font, which falls back
-    /// to the system fonts for characters it lacks (e.g. Chinese).
+    /// Text from the PC in a row of the panel just below the video (above the signals / video status
+    /// box): a "status" cell (refreshed by the PC: reach limits, head view locked, why teleop is not
+    /// running) and a "message" cell (one-off messages). Each cell falls back to a muted placeholder
+    /// when its duration runs out, so stale text vanishes when the PC stops.
+    /// The row is built at runtime (no scene or prefab change) in the panel's own style: the cells
+    /// copy the endpoint cell's background, outline and font, the colours are the panel's. It lives
+    /// in the panel content, so collapsing the panel hides it; it shows only while the PC is
+    /// connected, and the panel grows by its height then, so the video keeps its size.
     /// </summary>
     public class PicoBridgeHud : MonoBehaviour
     {
-        private const float LineHeight = 52f;
-        private const float LineGap = 4f;
-        private const float Inset = 10f;
-        private const int MaxFontSize = 30;
-        private static readonly Color BackgroundColor = new Color(0f, 0f, 0f, 0.62f);
-        private static readonly Color InfoColor = new Color(0.94f, 0.975f, 0.985f, 1f);
-        private static readonly Color WarnColor = new Color(1f, 0.78f, 0.2f, 1f);
-        private static readonly Color ErrorColor = new Color(1f, 0.36f, 0.36f, 1f);
+        private const float RowHeight = 56f;
+        private const float CellSpacing = 14f;
+        private const float MaxFontSize = 22f;
+        private const float MinFontSize = 14f;
+        private const string StatusPlaceholder = "No warnings";
+        private const string MessagePlaceholder = "No messages";
+        private static readonly Color TextColor = new Color(0.94f, 0.975f, 0.985f, 1f);
+        private static readonly Color MutedTextColor = new Color(0.66f, 0.72f, 0.75f, 1f);
+        private static readonly Color WarnColor = new Color(0.96f, 0.63f, 0.16f, 1f);
+        private static readonly Color ErrorColor = new Color(0.88f, 0.22f, 0.29f, 1f);
+        private static readonly Color FallbackSurfaceColor = new Color(0.086f, 0.102f, 0.112f, 0.92f);
 
-        private class Line
+        private class Cell
         {
-            public GameObject root;
-            public Text text;
+            public TMP_Text text;
+            public string placeholder;
             public float until = -1f;
         }
 
+        private PicoBridgeManager _manager;
         private PicoBridgePanelView _view;
-        private RectTransform _root;
-        private Line _status;
-        private Line _flash;
-        private Font _font;
+        private PicoBridgePanelController _controller;
+        private GameObject _row;
+        private float _rowExtraHeight;
+        private Cell _status;
+        private Cell _message;
 
-        /// <summary>slot "status" or "flash"; level "info", "warn" or "error"; empty text or 0 s hides it.</summary>
+        /// <summary>slot "status" or "flash"; level "info", "warn" or "error"; empty text or 0 s clears it.</summary>
         public void Show(string slot, string text, string level, float durationS)
         {
             if (!EnsureBuilt())
                 return;
 
-            var line = slot == "flash" ? _flash : _status;
+            var cell = slot == "flash" ? _message : _status;
             if (string.IsNullOrEmpty(text) || durationS <= 0f)
             {
-                line.until = -1f;
-                line.root.SetActive(false);
+                SetPlaceholder(cell);
                 return;
             }
 
-            line.text.text = text;
-            line.text.color = level == "error" ? ErrorColor : level == "warn" ? WarnColor : InfoColor;
-            line.until = Time.realtimeSinceStartup + durationS;
-            line.root.SetActive(true);
+            cell.text.text = text;
+            cell.text.color = level == "error" ? ErrorColor : level == "warn" ? WarnColor : TextColor;
+            cell.until = Time.realtimeSinceStartup + durationS;
         }
 
         private void Update()
         {
-            if (_root == null)
+            if (!EnsureBuilt())
                 return;
 
             float now = Time.realtimeSinceStartup;
-            foreach (var line in new[] { _status, _flash })
+            foreach (var cell in new[] { _status, _message })
             {
-                if (line.root.activeSelf && now > line.until)
-                    line.root.SetActive(false);
+                if (cell.until >= 0f && now > cell.until)
+                    SetPlaceholder(cell);
             }
 
-            // Status on the first row; the flash line takes it while there is no status.
-            float y = 0f;
-            foreach (var line in new[] { _status, _flash })
+            if (_manager == null)
+                _manager = GetComponent<PicoBridgeManager>();
+            if (_manager == null)
+                _manager = FindObjectOfType<PicoBridgeManager>();
+            bool visible = _manager != null && _manager.IsConnected;
+            if (_row.activeSelf != visible)
             {
-                if (!line.root.activeSelf)
-                    continue;
-                ((RectTransform)line.root.transform).anchoredPosition = new Vector2(0f, -y);
-                y += LineHeight + LineGap;
+                _row.SetActive(visible);
+                if (!visible)
+                {
+                    SetPlaceholder(_status);
+                    SetPlaceholder(_message);
+                }
             }
+            if (_controller != null)
+                _controller.SetExtraContentHeight(visible ? _rowExtraHeight : 0f);
+        }
 
-            AttachToVisibleArea();
+        private static void SetPlaceholder(Cell cell)
+        {
+            cell.until = -1f;
+            cell.text.text = cell.placeholder;
+            cell.text.color = MutedTextColor;
         }
 
         private bool EnsureBuilt()
         {
-            if (_root != null)
+            if (_row != null)
                 return true;
 
             _view = FindObjectOfType<PicoBridgePanelView>();
-            if (_view == null)
+            if (_view == null || _view.panelContentRoot == null)
                 return false;
+            _controller = _view.GetComponent<PicoBridgePanelController>();
 
-            _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            var go = new GameObject("PicoBridgeHud", typeof(RectTransform));
-            go.layer = _view.gameObject.layer;
-            _root = (RectTransform)go.transform;
-            _root.anchorMin = new Vector2(0f, 1f);
-            _root.anchorMax = new Vector2(1f, 1f);
-            _root.pivot = new Vector2(0.5f, 1f);
-            _root.sizeDelta = new Vector2(-2f * Inset, 2f * LineHeight + LineGap);
-            var layout = go.AddComponent<LayoutElement>();
-            layout.ignoreLayout = true;
+            var content = _view.panelContentRoot;
+            var rowRect = CreateRect("TeleopNotices", content);
+            _row = rowRect.gameObject;
+            var layout = _row.AddComponent<HorizontalLayoutGroup>();
+            layout.spacing = CellSpacing;
+            layout.childControlWidth = true;
+            layout.childControlHeight = true;
+            layout.childForceExpandWidth = true;
+            layout.childForceExpandHeight = true;
+            var element = _row.AddComponent<LayoutElement>();
+            element.preferredHeight = RowHeight;
+            element.minHeight = RowHeight;
+            element.flexibleHeight = 0f;
+            element.flexibleWidth = 1f;
 
-            _status = BuildLine("Status");
-            _flash = BuildLine("Flash");
-            AttachToVisibleArea();
+            // Just below the video, above the signals / video status box.
+            int index = _view.cameraPreviewRoot != null && _view.cameraPreviewRoot.parent == content
+                ? _view.cameraPreviewRoot.GetSiblingIndex() + 1
+                : content.childCount - 1;
+            rowRect.SetSiblingIndex(index);
+
+            var contentLayout = content.GetComponent<VerticalLayoutGroup>();
+            _rowExtraHeight = RowHeight + (contentLayout != null ? contentLayout.spacing : 0f);
+
+            _status = BuildCell("Status", rowRect, StatusPlaceholder, 3f);
+            _message = BuildCell("Message", rowRect, MessagePlaceholder, 2f);
+            _row.SetActive(false);
             return true;
         }
 
-        private Line BuildLine(string name)
+        private Cell BuildCell(string name, RectTransform parent, string placeholder, float flexibleWidth)
         {
-            var go = new GameObject(name, typeof(RectTransform));
-            go.layer = _root.gameObject.layer;
-            var rect = (RectTransform)go.transform;
-            rect.SetParent(_root, false);
-            rect.anchorMin = new Vector2(0f, 1f);
-            rect.anchorMax = new Vector2(1f, 1f);
-            rect.pivot = new Vector2(0.5f, 1f);
-            rect.sizeDelta = new Vector2(0f, LineHeight);
+            var rect = CreateRect(name, parent);
+            var element = rect.gameObject.AddComponent<LayoutElement>();
+            element.preferredHeight = RowHeight;
+            element.minHeight = RowHeight;
+            element.flexibleWidth = flexibleWidth;
 
-            var background = go.AddComponent<Image>();
-            background.color = BackgroundColor;
-            background.raycastTarget = false;
+            // The endpoint cell's look (sliced sprite, surface colour, outline).
+            var reference = _view.endpointText != null ? _view.endpointText.transform.parent : null;
+            var referenceImage = reference != null ? reference.GetComponent<Image>() : null;
+            var image = rect.gameObject.AddComponent<Image>();
+            image.raycastTarget = false;
+            if (referenceImage != null)
+            {
+                image.sprite = referenceImage.sprite;
+                image.type = referenceImage.type;
+                image.color = referenceImage.color;
+            }
+            else
+            {
+                image.color = FallbackSurfaceColor;
+            }
+            var referenceOutline = reference != null ? reference.GetComponent<Outline>() : null;
+            if (referenceOutline != null)
+            {
+                var outline = rect.gameObject.AddComponent<Outline>();
+                outline.effectColor = referenceOutline.effectColor;
+                outline.effectDistance = referenceOutline.effectDistance;
+                outline.useGraphicAlpha = referenceOutline.useGraphicAlpha;
+            }
 
-            var textGo = new GameObject("Text", typeof(RectTransform));
-            textGo.layer = go.layer;
-            var textRect = (RectTransform)textGo.transform;
-            textRect.SetParent(rect, false);
+            var textRect = CreateRect("Label", rect);
             textRect.anchorMin = Vector2.zero;
             textRect.anchorMax = Vector2.one;
-            textRect.offsetMin = new Vector2(14f, 2f);
-            textRect.offsetMax = new Vector2(-14f, -2f);
-            var text = textGo.AddComponent<Text>();
-            text.font = _font;
-            text.fontSize = MaxFontSize;
-            text.fontStyle = FontStyle.Bold;
-            text.alignment = TextAnchor.MiddleCenter;
-            text.horizontalOverflow = HorizontalWrapMode.Wrap;
-            text.verticalOverflow = VerticalWrapMode.Truncate;
-            text.resizeTextForBestFit = true;
-            text.resizeTextMinSize = 14;
-            text.resizeTextMaxSize = MaxFontSize;
-            text.raycastTarget = false;
+            textRect.offsetMin = new Vector2(14f, 4f);
+            textRect.offsetMax = new Vector2(-14f, -4f);
+            var label = textRect.gameObject.AddComponent<TextMeshProUGUI>();
+            if (_view.endpointText != null)
+            {
+                label.font = _view.endpointText.font;
+                label.fontSharedMaterial = _view.endpointText.fontSharedMaterial;
+            }
+            label.fontStyle = FontStyles.Bold;
+            label.alignment = TextAlignmentOptions.Center;
+            label.enableAutoSizing = true;
+            label.fontSizeMin = MinFontSize;
+            label.fontSizeMax = MaxFontSize;
+            label.fontSize = MaxFontSize;
+            label.enableWordWrapping = true;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.raycastTarget = false;
 
-            go.SetActive(false);
-            return new Line { root = go, text = text };
+            var cell = new Cell { text = label, placeholder = placeholder };
+            SetPlaceholder(cell);
+            return cell;
         }
 
-        /// <summary>Over the video while it is shown, else over the panel.</summary>
-        private void AttachToVisibleArea()
+        private static RectTransform CreateRect(string name, Transform parent)
         {
-            if (_view == null)
-                return;
-
-            Transform target = _view.cameraPreviewRoot != null && _view.cameraPreviewRoot.gameObject.activeInHierarchy
-                ? _view.cameraPreviewRoot
-                : _view.transform;
-            if (_root.parent != target)
-            {
-                _root.SetParent(target, false);
-                _root.anchoredPosition = new Vector2(0f, -Inset);
-            }
-            if (_root.GetSiblingIndex() != target.childCount - 1)
-                _root.SetAsLastSibling();
+            var go = new GameObject(name, typeof(RectTransform));
+            go.layer = parent.gameObject.layer;
+            go.transform.SetParent(parent, false);
+            return (RectTransform)go.transform;
         }
     }
 }
