@@ -18,6 +18,9 @@ class CameraRequest:
     bitrate: int = 8 * 1024 * 1024
     codec: str = "webrtc"
     source: str = "frames"
+    # This PC's address of the TCP connection the request came in on (set by the server, not
+    # sent by the headset). WebRTC gathers its ICE candidates on this address only.
+    local_ip: str | None = None
 
     @classmethod
     def from_json(cls, obj: dict[str, Any]) -> "CameraRequest":

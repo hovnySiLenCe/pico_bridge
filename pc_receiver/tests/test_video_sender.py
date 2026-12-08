@@ -86,7 +86,8 @@ class TestWebRtcPattern:
             sdp = "fake-sdp"
 
         class FakePeer:
-            def __init__(self):
+            def __init__(self, configuration=None):
+                self.configuration = configuration
                 self.localDescription = FakeDescription()
                 self.closed = False
                 peers.append(self)
@@ -109,7 +110,9 @@ class TestWebRtcPattern:
             async def close(self):
                 self.closed = True
 
-        fake_aiortc = types.SimpleNamespace(RTCPeerConnection=FakePeer)
+        fake_aiortc = types.SimpleNamespace(
+            RTCPeerConnection=FakePeer, RTCConfiguration=lambda iceServers=None: {"iceServers": iceServers}
+        )
         monkeypatch.setitem(sys.modules, "aiortc", fake_aiortc)
 
         async def send_signal(_name, _value):
@@ -123,6 +126,7 @@ class TestWebRtcPattern:
         assert sender.is_running is False
         assert len(peers) == 1
         assert peers[0].closed is True
+        assert peers[0].configuration == {"iceServers": []}  # no STUN on the LAN
 
     def test_external_frame_source_validates_rgb_uint8(self):
         source = ExternalVideoFrameSource()
@@ -208,6 +212,15 @@ class TestServerCameraDispatch:
         server, writer = self._make_server(on_camera_stop=lambda: stopped.append(True))
         asyncio.run(server._handle_function(self._stop_packet(), writer))
         assert stopped == [True]
+
+    def test_start_camera_records_the_local_address_of_the_connection(self):
+        requests: list[CameraRequest] = []
+        server, writer = self._make_server(on_camera_request=requests.append)
+        writer.peername = ("10.198.1.154", 33770)
+        writer.sockname = ("10.198.1.229", 63901)
+        asyncio.run(server._handle_function(self._camera_packet({"codec": "webrtc"}), writer))
+        assert requests[0].local_ip == "10.198.1.229"
+        assert CameraRequest.from_json({"local_ip": "1.2.3.4"}).local_ip is None  # never from the headset
 
     def test_bad_camera_payload_does_not_crash(self):
         requests: list[CameraRequest] = []
@@ -296,3 +309,38 @@ def test_answered_video_codec_reads_the_first_payload_type():
           "a=rtpmap:97 VP8/90000\r\na=rtpmap:99 H264/90000\r\n"
     assert answered_video_codec(sdp) == "H264"
     assert answered_video_codec("v=0\r\n") is None
+
+
+def test_ice_gather_address_skips_loopback_and_wildcards():
+    from pico_bridge.webrtc_sender import ice_gather_address
+
+    assert ice_gather_address("10.198.1.229") == "10.198.1.229"
+    assert ice_gather_address("::ffff:10.198.1.229") == "10.198.1.229"
+    for unusable in (None, "", "127.0.0.1", "::1", "0.0.0.0", "not-an-ip"):
+        assert ice_gather_address(unusable) is None
+
+
+def test_offer_gathers_ice_candidates_on_the_given_address_only():
+    """The 2026-12-08 drop: media ran over the Wi-Fi address, which changed at a roam."""
+    import asyncio
+
+    from aioice import ice
+    from aiortc import RTCConfiguration, RTCPeerConnection, VideoStreamTrack
+
+    from pico_bridge.webrtc_sender import ice_host_addresses
+
+    original = ice.get_host_addresses
+
+    async def candidate_addresses(address):
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))  # no STUN: offline test
+        pc.addTrack(VideoStreamTrack())
+        offer = await pc.createOffer()
+        with ice_host_addresses(address):
+            await pc.setLocalDescription(offer)
+        sdp = pc.localDescription.sdp
+        await pc.close()
+        return {line.split()[4] for line in sdp.splitlines() if line.startswith("a=candidate:")}
+
+    assert asyncio.run(candidate_addresses("127.0.0.1")) == {"127.0.0.1"}
+    assert ice.get_host_addresses is original  # restored afterwards
+    assert asyncio.run(candidate_addresses(None)) == set(original(use_ipv4=True, use_ipv6=True))

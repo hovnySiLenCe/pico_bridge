@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
 import logging
 import threading
 import time
@@ -172,11 +174,13 @@ class WebRtcVideoSender:
             if self._source not in ("test-pattern", "frames"):
                 raise ValueError(f"unsupported WebRTC video source: {self._source!r}")
 
-            from aiortc import RTCPeerConnection
+            from aiortc import RTCConfiguration, RTCPeerConnection
 
             self._generation += 1
             generation = self._generation
-            pc = RTCPeerConnection()
+            # No STUN server: the headset is on the same LAN, so host candidates are all it needs.
+            # aiortc's default (a Google STUN server) held every offer back 5 s waiting for it.
+            pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
             self._pc = pc
             self._running = True
 
@@ -206,18 +210,20 @@ class WebRtcVideoSender:
                 pc.addTrack(track)
                 bitrate = _tune_encoding(pc, req.bitrate)
                 offer = await pc.createOffer()
-                await pc.setLocalDescription(offer)
+                with ice_host_addresses(ice_gather_address(req.local_ip)):  # gathering happens here
+                    await pc.setLocalDescription(offer)
                 local = pc.localDescription
                 await self._send_signal("WebRtcOffer", {"type": local.type, "sdp": local.sdp})
             except Exception:
                 await self._stop_locked()
                 raise
 
+            ice_on = ice_gather_address(req.local_ip) or "all interfaces"
             if bitrate is None:
-                log.info("WebRTC offer sent (%dx%d @%dfps)", req.width, req.height, req.fps)
+                log.info("WebRTC offer sent (%dx%d @%dfps, ICE on %s)", req.width, req.height, req.fps, ice_on)
             else:
-                log.info("WebRTC offer sent (%dx%d @%dfps, %.1f Mbit/s, H.264 preferred)",
-                         req.width, req.height, req.fps, bitrate / 1e6)
+                log.info("WebRTC offer sent (%dx%d @%dfps, %.1f Mbit/s, H.264 preferred, ICE on %s)",
+                         req.width, req.height, req.fps, bitrate / 1e6, ice_on)
 
     def _create_track(self, req: CameraRequest) -> Any:
         if self._source == "frames":
@@ -291,6 +297,48 @@ class WebRtcVideoSender:
             except Exception as exc:  # pragma: no cover - defensive around native aiortc internals
                 log.debug("Ignoring WebRTC peer close error: %s", exc)
             log.info("WebRTC sender stopped")
+
+
+def ice_gather_address(local_ip: str | None) -> str | None:
+    """The one address to gather ICE host candidates on: the PC's end of the headset's TCP
+    connection, or None (all interfaces) when that is unknown, loopback (adb reverse) or a
+    wildcard."""
+    if not local_ip:
+        return None
+    try:
+        address = ipaddress.ip_address(local_ip.split("%", 1)[0])
+    except ValueError:
+        return None
+    if address.is_loopback or address.is_unspecified:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
+@contextlib.contextmanager
+def ice_host_addresses(address: str | None):
+    """While active, aioice gathers host candidates on ``address`` only (None: unchanged).
+
+    By default aioice binds a socket on every interface (wired, Wi-Fi, docker, VPN) and the
+    pair that wins may be on an address that goes away: on 2026-12-08 the media ran over the
+    PC's Wi-Fi, the Wi-Fi roamed and got a new DHCP address, every packet then failed with
+    "Network is unreachable" and the consent checks closed the video 30 s later. The headset's
+    TCP control connection already reaches this PC on a known-good address, so the video uses
+    that one too. aioice has no option for this, so its address lookup is swapped for the
+    duration of the gathering (one peer at a time, under the sender's lock).
+    """
+    if address is None:
+        yield
+        return
+    from aioice import ice
+
+    original = ice.get_host_addresses
+    ice.get_host_addresses = lambda use_ipv4, use_ipv6: [address]
+    try:
+        yield
+    finally:
+        ice.get_host_addresses = original
 
 
 def _tune_encoding(pc: Any, bitrate: int) -> int | None:

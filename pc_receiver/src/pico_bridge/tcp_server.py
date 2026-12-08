@@ -27,6 +27,13 @@ def _peer_ip(writer: asyncio.StreamWriter) -> str | None:
     return None
 
 
+def _local_ip(writer: asyncio.StreamWriter) -> str | None:
+    sock = writer.get_extra_info("sockname")
+    if isinstance(sock, tuple) and sock:
+        return str(sock[0])
+    return None
+
+
 def _is_loopback_or_local_peer(writer: asyncio.StreamWriter) -> bool:
     peer_ip = _peer_ip(writer)
     sock = writer.get_extra_info("sockname")
@@ -317,8 +324,10 @@ class PicoBridgeServer:
             req.ip = peer_ip
         elif peer_ip and req.ip != peer_ip:
             log.info("camera request keeps advertised decoder IP %s (control peer=%s)", req.ip, peer_ip)
-        log.info("camera request: %s:%d %dx%d @%dfps codec=%s",
-                 req.ip, req.port, req.width, req.height, req.fps, req.codec)
+        if writer is not None:
+            req.local_ip = _local_ip(writer)
+        log.info("camera request: %s:%d %dx%d @%dfps codec=%s (headset reached this PC at %s)",
+                 req.ip, req.port, req.width, req.height, req.fps, req.codec, req.local_ip or "?")
         if self._on_camera_request:
             self._on_camera_request(req)
 
