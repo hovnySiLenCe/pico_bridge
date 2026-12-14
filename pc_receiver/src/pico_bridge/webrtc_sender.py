@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Awaitable, Callable
 
@@ -53,16 +54,29 @@ class TestPatternTrack(_VideoStreamTrackBase):
         return video_frame
 
 
+@dataclass(frozen=True)
+class PushedFrame:
+    frame: np.ndarray | None
+    seq: int
+    pushed_at: float  # time.monotonic() of the push (0.0 before the first)
+    received_at: float  # when the pusher got it (e.g. the camera message arrived), else pushed_at
+
+
 class ExternalVideoFrameSource:
-    """Thread-safe latest-frame buffer for user-supplied RGB video."""
+    """Thread-safe latest-frame buffer for user-supplied RGB video. Tracks waiting for a new
+    frame (:meth:`add_waiter`) are woken on their event loop by each push."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._frame: np.ndarray | None = None
         self._seq = 0
         self._updated_at = 0.0
+        self._received_at = 0.0
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
-    def push(self, frame: np.ndarray) -> int:
+    def push(self, frame: np.ndarray, received_at: float | None = None) -> int:
+        """Store ``frame`` as the newest. ``received_at`` (time.monotonic()) is when the caller
+        got it, e.g. when the camera message arrived: the sender logs the latency from there."""
         if not isinstance(frame, np.ndarray):
             raise TypeError("video frame must be a numpy.ndarray")
         if frame.dtype != np.uint8:
@@ -80,19 +94,88 @@ class ExternalVideoFrameSource:
             self._seq += 1
             self._frame = frame
             self._updated_at = time.monotonic()
-            return self._seq
+            self._received_at = self._updated_at if received_at is None else float(received_at)
+            seq = self._seq
+            waiters = list(self._waiters)
+        for loop, event in waiters:
+            with contextlib.suppress(RuntimeError):  # that loop is closed: its track is gone
+                loop.call_soon_threadsafe(event.set)
+        return seq
 
     def latest(self) -> tuple[np.ndarray | None, int, float]:
+        pushed = self.latest_frame()
+        return pushed.frame, pushed.seq, pushed.pushed_at
+
+    def latest_frame(self) -> PushedFrame:
         with self._lock:
             frame = None if self._frame is None else self._frame.copy()
-            return frame, self._seq, self._updated_at
+            return PushedFrame(frame, self._seq, self._updated_at, self._received_at)
+
+    def add_waiter(self, event: asyncio.Event) -> None:
+        """Set ``event`` (on the running loop) whenever a frame is pushed."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            self._waiters.append((loop, event))
+
+    def remove_waiter(self, event: asyncio.Event) -> None:
+        with self._lock:
+            self._waiters = [(loop, e) for loop, e in self._waiters if e is not event]
+
+
+class VideoTiming:
+    """Per-frame latency samples of the sender, summarised (and cleared) every report."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clear()
+
+    def _clear(self) -> None:
+        self.stages: dict[str, list[float]] = {"process": [], "wait": [], "convert": [], "encode_send": [], "total": []}
+        self.sent = 0
+        self.repeated = 0
+        self._since = time.monotonic()
+
+    def add(self, stage: str, seconds: float) -> None:
+        with self._lock:
+            self.stages[stage].append(seconds * 1000.0)
+
+    def count(self, *, repeated: bool) -> None:
+        with self._lock:
+            self.sent += 1
+            self.repeated += int(repeated)
+
+    def summary(self) -> str:
+        """'30.0 fps (0 repeated); ms p50/p95: process 18/25, wait ...'; then cleared."""
+        with self._lock:
+            span = max(1e-6, time.monotonic() - self._since)
+            parts = [f"{self.sent / span:.1f} fps ({self.repeated} repeated)"]
+            stages = []
+            for name, values in self.stages.items():
+                if values:
+                    p50, p95 = np.percentile(values, [50, 95])
+                    stages.append(f"{name} {p50:.0f}/{p95:.0f}")
+            if stages:
+                parts.append("ms p50/p95: " + ", ".join(stages))
+            self._clear()
+        return "; ".join(parts)
 
 
 class ExternalVideoTrack(_VideoStreamTrackBase):
-    """aiortc-compatible video track backed by user-pushed RGB frames."""
+    """aiortc-compatible video track backed by user-pushed RGB frames.
+
+    Each new pushed frame goes to the encoder as soon as it arrives (at most ``fps`` frames a
+    second), stamped with the time it was pushed. It used to sleep a fixed 1/fps and then take
+    the newest frame: with the conversion and encoding on top every cycle took ~47 ms, so the
+    headset got 20 fps from a 30 fps camera, each frame waited up to a cycle, and the RTP
+    timestamps (+33 ms a frame) ran ahead of the real spacing (2026-12-09 trace). Without a new
+    frame for ``_REPEAT_AFTER_S`` the last one (black before the first) is sent again so the
+    stream stays alive.
+    """
 
     kind = "video"
     _NO_FRAME_WARNING_SECONDS = 2.0
+    _REPEAT_AFTER_S = 0.5
+    _MIN_INTERVAL_FRACTION = 0.8  # of 1/fps: camera jitter must not hold a frame back
 
     def __init__(self, source: ExternalVideoFrameSource, width: int, height: int, fps: int):
         super().__init__()
@@ -100,26 +183,85 @@ class ExternalVideoTrack(_VideoStreamTrackBase):
         self.width = width
         self.height = height
         self.fps = max(1, fps)
-        self._frame_index = 0
         self._time_base = Fraction(1, 90_000)
-        self._pts_step = 90_000 // self.fps
         self._last_missing_warning_at = 0.0
+        self._last_seq = -1
+        self._last_frame: np.ndarray | None = None
+        self._last_pick: float | None = None
+        self._last_return: float | None = None
+        self._t0: float | None = None
+        self._last_pts = -1
+        self._total_from: float | None = None
+        self._event: asyncio.Event | None = None
+        self.timing = VideoTiming()
 
     async def recv(self) -> av.VideoFrame:
-        await asyncio.sleep(1 / self.fps)
-        frame, _, _ = self.source.latest()
+        loop = asyncio.get_running_loop()
+        now = time.monotonic()
+        if self._last_return is not None:  # aiortc encoded and sent the previous frame meanwhile
+            self.timing.add("encode_send", now - self._last_return)
+            if self._total_from is not None:  # pusher got it -> on the wire
+                self.timing.add("total", now - self._total_from)
+        if self._event is None:
+            self._event = asyncio.Event()
+            self.source.add_waiter(self._event)
+        if self._last_pick is not None:
+            earliest = self._last_pick + self._MIN_INTERVAL_FRACTION / self.fps
+            if earliest > now:
+                await asyncio.sleep(earliest - now)
+        pushed = await self._next_pushed()
+        picked = time.monotonic()
+        self._last_pick = picked
+        repeated = pushed is None or pushed.seq == self._last_seq or pushed.frame is None
+        if pushed is not None and pushed.frame is not None and not repeated:
+            self._last_seq = pushed.seq
+            self._last_frame = pushed.frame
+            self.timing.add("process", max(0.0, pushed.pushed_at - pushed.received_at))
+            self.timing.add("wait", max(0.0, picked - pushed.pushed_at))
+        frame = self._last_frame
         if frame is None:
             frame = self._black_frame()
-            now = time.monotonic()
-            if now - self._last_missing_warning_at >= self._NO_FRAME_WARNING_SECONDS:
-                self._last_missing_warning_at = now
+            if picked - self._last_missing_warning_at >= self._NO_FRAME_WARNING_SECONDS:
+                self._last_missing_warning_at = picked
                 log.warning("external video source has no pushed frames yet; sending black frames")
-        video_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
-        video_frame = video_frame.reformat(width=self.width, height=self.height, format="yuv420p")
-        video_frame.pts = self._frame_index * self._pts_step
+        video_frame = await loop.run_in_executor(None, self._convert, frame)
+        converted = time.monotonic()
+        self.timing.add("convert", converted - picked)
+        stamp = pushed.pushed_at if not repeated else picked
+        if self._t0 is None:
+            self._t0 = stamp
+        pts = max(int(round((stamp - self._t0) * 90_000)), self._last_pts + 1)
+        self._last_pts = pts
+        video_frame.pts = pts
         video_frame.time_base = self._time_base
-        self._frame_index += 1
+        self.timing.count(repeated=repeated)
+        self._total_from = None if repeated else pushed.received_at
+        self._last_return = time.monotonic()
         return video_frame
+
+    async def _next_pushed(self) -> PushedFrame | None:
+        """The newest pushed frame once it is new, or whatever is there after _REPEAT_AFTER_S."""
+        assert self._event is not None
+        deadline = time.monotonic() + self._REPEAT_AFTER_S
+        while True:
+            self._event.clear()
+            pushed = self.source.latest_frame()
+            if pushed.frame is not None and pushed.seq != self._last_seq:
+                return pushed
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return pushed
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._event.wait(), remaining)
+
+    def _convert(self, frame: np.ndarray) -> av.VideoFrame:
+        video_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
+        return video_frame.reformat(width=self.width, height=self.height, format="yuv420p")
+
+    def stop(self) -> None:
+        if self._event is not None:
+            self.source.remove_waiter(self._event)
+        super().stop()
 
     def _black_frame(self) -> np.ndarray:
         return np.zeros((self.height, self.width, 3), dtype=np.uint8)
@@ -146,6 +288,7 @@ class WebRtcVideoSender:
     """PC-side WebRTC peer that sends a video track to the headset."""
 
     _DISCONNECTED_GRACE_SECONDS = 6.0
+    _REPORT_SECONDS = 5.0  # one log line of frame rate, latency per stage and network stats
 
     def __init__(
         self,
@@ -161,6 +304,7 @@ class WebRtcVideoSender:
         self._running = False
         self._lock = asyncio.Lock()
         self._generation = 0
+        self._report_task: asyncio.Task | None = None
 
     @property
     def is_running(self) -> bool:
@@ -224,6 +368,28 @@ class WebRtcVideoSender:
             else:
                 log.info("WebRTC offer sent (%dx%d @%dfps, %.1f Mbit/s, H.264 preferred, ICE on %s)",
                          req.width, req.height, req.fps, bitrate / 1e6, ice_on)
+            self._report_task = asyncio.create_task(self._report_loop(pc, generation, track))
+
+    async def _report_loop(self, pc: Any, generation: int, track: Any) -> None:
+        """Every _REPORT_SECONDS: frames sent, the sender's latency per stage (p50/p95) and the
+        headset's receiver reports (round trip, jitter, loss)."""
+        previous: tuple[float, int] | None = None
+        while True:
+            await asyncio.sleep(self._REPORT_SECONDS)
+            if self._pc is not pc or self._generation != generation:
+                return
+            parts = []
+            timing = getattr(track, "timing", None)
+            if timing is not None:
+                parts.append(timing.summary())
+            try:
+                report = await pc.getStats()
+            except Exception as exc:  # noqa: BLE001 -- statistics only
+                log.debug("WebRTC getStats failed: %s", exc)
+                report = None
+            network, previous = network_summary(report, previous, time.monotonic())
+            parts.append(network)
+            log.info("WebRTC video: %s", "; ".join(parts))
 
     def _create_track(self, req: CameraRequest) -> Any:
         if self._source == "frames":
@@ -281,6 +447,9 @@ class WebRtcVideoSender:
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
+        if self._report_task is not None:
+            self._report_task.cancel()
+            self._report_task = None
         pc = self._pc
         track = self._track
         self._pc = None
@@ -297,6 +466,38 @@ class WebRtcVideoSender:
             except Exception as exc:  # pragma: no cover - defensive around native aiortc internals
                 log.debug("Ignoring WebRTC peer close error: %s", exc)
             log.info("WebRTC sender stopped")
+
+
+def network_summary(
+    report: Any, previous: tuple[float, int] | None, now: float
+) -> tuple[str, tuple[float, int] | None]:
+    """'8.3 Mbit/s, headset: RTT 6 ms, jitter 2 ms, lost 0 (0.0 %)' from aiortc's stats report,
+    and the (time, bytes sent) for the next call's bitrate."""
+    sent_bytes = None
+    remote = None
+    for stats in (report or {}).values():
+        kind = getattr(stats, "type", "")
+        if kind == "outbound-rtp" and getattr(stats, "kind", "video") == "video":
+            sent_bytes = int(stats.bytesSent)
+        elif kind == "remote-inbound-rtp" and getattr(stats, "kind", "video") == "video":
+            remote = stats
+    parts = []
+    current = None
+    if sent_bytes is not None:
+        current = (now, sent_bytes)
+        if previous is not None and now > previous[0] and sent_bytes >= previous[1]:
+            parts.append(f"{(sent_bytes - previous[1]) * 8 / (now - previous[0]) / 1e6:.1f} Mbit/s")
+    if remote is None:
+        parts.append("no receiver report from the headset yet")
+    else:
+        rtt = getattr(remote, "roundTripTime", None)
+        rtt_text = "n/a" if rtt is None else f"{rtt * 1000:.0f} ms"
+        jitter_ms = float(remote.jitter) / 90.0  # RTP units of the 90 kHz video clock
+        lost = int(remote.packetsLost)
+        received = int(getattr(remote, "packetsReceived", 0) or 0)
+        share = 100.0 * lost / max(1, lost + received)
+        parts.append(f"headset: RTT {rtt_text}, jitter {jitter_ms:.0f} ms, lost {lost} ({share:.1f} %)")
+    return ", ".join(parts), current
 
 
 def ice_gather_address(local_ip: str | None) -> str | None:

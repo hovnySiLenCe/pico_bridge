@@ -135,10 +135,12 @@ class PicoBridge:
     def recent_frames(self) -> tuple[PicoFrame, ...]:
         return self._frame_store.recent_frames()
 
-    def push_video_frame(self, frame: np.ndarray) -> int:
+    def push_video_frame(self, frame: np.ndarray, received_at: float | None = None) -> int:
+        """Newest RGB frame for the headset. ``received_at`` (time.monotonic()): when the caller
+        got it (e.g. the camera message arrived), so the sender's latency log starts there."""
         if self._video_frame_source is None:
             raise RuntimeError('push_video_frame() requires PicoBridge(video="frames")')
-        return self._video_frame_source.push(frame)
+        return self._video_frame_source.push(frame, received_at=received_at)
 
     def set_video_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
