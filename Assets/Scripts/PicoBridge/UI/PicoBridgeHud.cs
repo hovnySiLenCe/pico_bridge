@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -9,6 +10,8 @@ namespace PicoBridge.UI
     /// box): a "status" cell (refreshed by the PC: reach limits, head view locked, why teleop is not
     /// running) and a "message" cell (one-off messages). Each cell falls back to a muted placeholder
     /// when its duration runs out, so stale text vanishes when the PC stops.
+    /// Below it a second row (once the PC has sent it) says what each button or gesture does, one
+    /// cell each: the button on top, its function under it.
     /// The row is built at runtime (no scene or prefab change) in the panel's own style: the cells
     /// copy the endpoint cell's background, outline and font, the colours are the panel's. It lives
     /// in the panel content, so collapsing the panel hides it; it shows only while the PC is
@@ -20,6 +23,9 @@ namespace PicoBridge.UI
         private const float CellSpacing = 14f;
         private const float MaxFontSize = 22f;
         private const float MinFontSize = 14f;
+        private const float ControlsSpacing = 6f;
+        private const float ControlsPadding = 7f;
+        private const float ControlsFontSize = 20f;
         private const string StatusPlaceholder = "No warnings";
         private const string MessagePlaceholder = "No messages";
         private static readonly Color TextColor = new Color(0.94f, 0.975f, 0.985f, 1f);
@@ -42,6 +48,66 @@ namespace PicoBridge.UI
         private float _rowExtraHeight;
         private Cell _status;
         private Cell _message;
+        private RectTransform _controlsRow;
+        private readonly List<TMP_Text> _controls = new List<TMP_Text>();
+        private string _controlsItems = "";
+        private float _controlsWidth = -1f;  // the row width the cells were fitted to
+
+        /// <summary>What each button or gesture does: "button=function|button=function|...";
+        /// stays until replaced, cleared (empty) or disconnected.</summary>
+        public void ShowControls(string items)
+        {
+            items = items ?? "";
+            if (!EnsureBuilt() || items == _controlsItems)
+                return;
+
+            _controlsItems = items;
+            _controlsWidth = -1f;
+            foreach (var label in _controls)
+                Destroy(label.transform.parent.gameObject);
+            _controls.Clear();
+            foreach (var item in items.Split('|'))
+            {
+                int split = item.IndexOf('=');
+                if (split <= 0)
+                    continue;
+                var label = BuildLabel(_controlsRow, "Control", 1f, ControlsPadding);
+                label.enableAutoSizing = false;
+                label.enableWordWrapping = false;
+                label.overflowMode = TextOverflowModes.Overflow;
+                label.color = TextColor;
+                string muted = ColorUtility.ToHtmlStringRGB(MutedTextColor);
+                label.text = $"{item.Substring(0, split)}\n<color=#{muted}>{item.Substring(split + 1)}</color>";
+                _controls.Add(label);
+            }
+        }
+
+        /// <summary>One font size for the whole row, as large as fits, and cells as wide as their text.</summary>
+        private void FitControls()
+        {
+            float width = _controlsRow.rect.width;
+            if (_controls.Count == 0 || width <= 0f || Mathf.Approximately(width, _controlsWidth))
+                return;
+
+            _controlsWidth = width;
+            float gaps = ControlsSpacing * (_controls.Count - 1) + 2f * ControlsPadding * _controls.Count;
+            float total = 0f;
+            var widths = new float[_controls.Count];
+            for (int i = 0; i < widths.Length; i++)
+            {
+                _controls[i].fontSize = ControlsFontSize;
+                widths[i] = _controls[i].GetPreferredValues(_controls[i].text).x;
+                total += widths[i];
+            }
+            float scale = Mathf.Min(1f, 0.98f * (width - gaps) / Mathf.Max(1f, total));
+            for (int i = 0; i < widths.Length; i++)
+            {
+                _controls[i].fontSize = ControlsFontSize * scale;
+                var element = _controls[i].transform.parent.GetComponent<LayoutElement>();
+                element.minWidth = widths[i] * scale + 2f * ControlsPadding;
+                element.preferredWidth = element.minWidth;
+            }
+        }
 
         /// <summary>slot "status" or "flash"; level "info", "warn" or "error"; empty text or 0 s clears it.</summary>
         public void Show(string slot, string text, string level, float durationS)
@@ -85,10 +151,16 @@ namespace PicoBridge.UI
                 {
                     SetPlaceholder(_status);
                     SetPlaceholder(_message);
+                    ShowControls("");
                 }
             }
+            bool controls = visible && _controls.Count > 0;
+            if (_controlsRow.gameObject.activeSelf != controls)
+                _controlsRow.gameObject.SetActive(controls);
+            if (controls)
+                FitControls();
             if (_controller != null)
-                _controller.SetExtraContentHeight(visible ? _rowExtraHeight : 0f);
+                _controller.SetExtraContentHeight((visible ? _rowExtraHeight : 0f) + (controls ? _rowExtraHeight : 0f));
         }
 
         private static void SetPlaceholder(Cell cell)
@@ -109,25 +181,16 @@ namespace PicoBridge.UI
             _controller = _view.GetComponent<PicoBridgePanelController>();
 
             var content = _view.panelContentRoot;
-            var rowRect = CreateRect("TeleopNotices", content);
+            var rowRect = BuildRow("TeleopNotices", content, CellSpacing);
             _row = rowRect.gameObject;
-            var layout = _row.AddComponent<HorizontalLayoutGroup>();
-            layout.spacing = CellSpacing;
-            layout.childControlWidth = true;
-            layout.childControlHeight = true;
-            layout.childForceExpandWidth = true;
-            layout.childForceExpandHeight = true;
-            var element = _row.AddComponent<LayoutElement>();
-            element.preferredHeight = RowHeight;
-            element.minHeight = RowHeight;
-            element.flexibleHeight = 0f;
-            element.flexibleWidth = 1f;
+            _controlsRow = BuildRow("TeleopControls", content, ControlsSpacing);
 
             // Just below the video, above the signals / video status box.
             int index = _view.cameraPreviewRoot != null && _view.cameraPreviewRoot.parent == content
                 ? _view.cameraPreviewRoot.GetSiblingIndex() + 1
                 : content.childCount - 1;
             rowRect.SetSiblingIndex(index);
+            _controlsRow.SetSiblingIndex(index + 1);
 
             var contentLayout = content.GetComponent<VerticalLayoutGroup>();
             _rowExtraHeight = RowHeight + (contentLayout != null ? contentLayout.spacing : 0f);
@@ -135,10 +198,36 @@ namespace PicoBridge.UI
             _status = BuildCell("Status", rowRect, StatusPlaceholder, 3f);
             _message = BuildCell("Message", rowRect, MessagePlaceholder, 2f);
             _row.SetActive(false);
+            _controlsRow.gameObject.SetActive(false);
             return true;
         }
 
+        private static RectTransform BuildRow(string name, Transform parent, float spacing)
+        {
+            var rect = CreateRect(name, parent);
+            var layout = rect.gameObject.AddComponent<HorizontalLayoutGroup>();
+            layout.spacing = spacing;
+            layout.childControlWidth = true;
+            layout.childControlHeight = true;
+            layout.childForceExpandWidth = true;
+            layout.childForceExpandHeight = true;
+            var element = rect.gameObject.AddComponent<LayoutElement>();
+            element.preferredHeight = RowHeight;
+            element.minHeight = RowHeight;
+            element.flexibleHeight = 0f;
+            element.flexibleWidth = 1f;
+            return rect;
+        }
+
         private Cell BuildCell(string name, RectTransform parent, string placeholder, float flexibleWidth)
+        {
+            var cell = new Cell { text = BuildLabel(parent, name, flexibleWidth, 14f), placeholder = placeholder };
+            SetPlaceholder(cell);
+            return cell;
+        }
+
+        /// <summary>A cell in the panel's style; returns its text.</summary>
+        private TMP_Text BuildLabel(RectTransform parent, string name, float flexibleWidth, float padding)
         {
             var rect = CreateRect(name, parent);
             var element = rect.gameObject.AddComponent<LayoutElement>();
@@ -173,8 +262,8 @@ namespace PicoBridge.UI
             var textRect = CreateRect("Label", rect);
             textRect.anchorMin = Vector2.zero;
             textRect.anchorMax = Vector2.one;
-            textRect.offsetMin = new Vector2(14f, 4f);
-            textRect.offsetMax = new Vector2(-14f, -4f);
+            textRect.offsetMin = new Vector2(padding, 4f);
+            textRect.offsetMax = new Vector2(-padding, -4f);
             var label = textRect.gameObject.AddComponent<TextMeshProUGUI>();
             if (_view.endpointText != null)
             {
@@ -190,10 +279,7 @@ namespace PicoBridge.UI
             label.enableWordWrapping = true;
             label.overflowMode = TextOverflowModes.Ellipsis;
             label.raycastTarget = false;
-
-            var cell = new Cell { text = label, placeholder = placeholder };
-            SetPlaceholder(cell);
-            return cell;
+            return label;
         }
 
         private static RectTransform CreateRect(string name, Transform parent)

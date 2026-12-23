@@ -249,6 +249,11 @@ namespace PicoBridge
                 HandleNotice(json);
                 return;
             }
+            if (functionName == "ControlsHelp")
+            {
+                _hud?.ShowControls(ExtractString(json, "items"));
+                return;
+            }
             if (functionName == "PanelLayout")
             {
                 HandlePanelLayout(json);
