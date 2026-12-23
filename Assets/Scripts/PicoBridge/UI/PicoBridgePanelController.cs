@@ -83,6 +83,7 @@ namespace PicoBridge.UI
         private void OnDisable()
         {
             UiHover.Left = UiHover.Right = false;
+            UiHover.LeftHand = UiHover.RightHand = false;
             if (_cameraPreviewRequested)
                 manager?.WebRtcCamera?.StopPreview();
 
@@ -366,16 +367,17 @@ namespace PicoBridge.UI
         /// <summary>
         /// Which controller's ray rests on the Fixed / Follow button (UiHover, sent with that
         /// controller's tracking data): the PC then ignores that controller for teleop, so aiming
-        /// at and clicking the button only works the button.
+        /// at and clicking the button only works the button. A hand's ray counts on every control
+        /// of the panel: its click is a pinch, which would also move the gripper.
         /// </summary>
         private void UpdateFollowButtonHover()
         {
-            bool left = false, right = false;
+            bool left = false, right = false, leftHand = false, rightHand = false;
             if (_followButton != null && _followButton.isActiveAndEnabled)
             {
                 if (_rays.Length == 0 && Time.unscaledTime >= _nextRayLookup)
                 {
-                    _rays = FindObjectsOfType<XRRayInteractor>();
+                    _rays = FindObjectsOfType<XRRayInteractor>(true);  // hand rays are off until tracked
                     _nextRayLookup = Time.unscaledTime + 1f;
                 }
                 var button = _followButton.transform;
@@ -383,8 +385,17 @@ namespace PicoBridge.UI
                 {
                     if (ray == null || !ray.isActiveAndEnabled)
                         continue;
-                    if (!ray.TryGetCurrentUIRaycastResult(out var hit) || hit.gameObject == null ||
-                        !hit.gameObject.transform.IsChildOf(button))
+                    if (!ray.TryGetCurrentUIRaycastResult(out var hit) || hit.gameObject == null)
+                        continue;
+                    if (ray.xrController is HandRayController hand)
+                    {
+                        if (hit.gameObject.GetComponentInParent<Selectable>() == null)
+                            continue;
+                        if (hand.IsLeft) leftHand = true;
+                        else rightHand = true;
+                        continue;
+                    }
+                    if (!hit.gameObject.transform.IsChildOf(button))
                         continue;
                     switch (UiHover.SideOf(ray.transform))
                     {
@@ -396,6 +407,8 @@ namespace PicoBridge.UI
             }
             UiHover.Left = left;
             UiHover.Right = right;
+            UiHover.LeftHand = leftHand;
+            UiHover.RightHand = rightHand;
         }
 
         private void ToggleFollowHead()

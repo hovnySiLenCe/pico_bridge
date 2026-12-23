@@ -6,7 +6,7 @@ using UnityEngine.XR.Interaction.Toolkit.UI;
 namespace PicoBridge.UI
 {
     /// <summary>
-    /// Configures world-space Canvas input for controller rays on device and mouse input in Editor.
+    /// Configures world-space Canvas input for controller and hand rays on device and mouse input in Editor.
     /// The visible bridge panel is owned by PicoBridgePanelController.
     /// </summary>
     public class PicoBridgeUI : MonoBehaviour
@@ -25,6 +25,7 @@ namespace PicoBridge.UI
         private void ConfigureWorldSpaceCanvasInput()
         {
             EnsureXrEventSystem();
+            HandRayController.InstallBesideControllers();
 
             var canvases = FindObjectsOfType<Canvas>(true);
             foreach (var canvas in canvases)

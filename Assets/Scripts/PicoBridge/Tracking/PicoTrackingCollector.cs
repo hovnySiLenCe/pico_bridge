@@ -185,6 +185,12 @@ namespace PicoBridge.Tracking
                 _sb.Append(",\"HandJointLocations\":[]");
             }
 
+            // The hand's ray rests on a panel control: its pinch clicks there, not the gripper.
+            bool uiHover = handType == HandType.HandLeft
+                ? PicoBridge.UI.UiHover.LeftHand
+                : PicoBridge.UI.UiHover.RightHand;
+            _sb.Append($",\"uiHover\":{BoolStr(uiHover)}");
+
             _sb.Append('}');
         }
 
