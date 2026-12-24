@@ -29,6 +29,10 @@ namespace PicoBridge.UI
         private HeadGazeCanvasFollower _follower;
         private Button _followButton;
         private TMP_Text _followLabel;
+        private ScreenRecorder _recorder;
+        private Button _recordButton;
+        private TMP_Text _recordLabel;
+        private Color _recordIdleColor;
         private XRRayInteractor[] _rays = new XRRayInteractor[0];
         private float _nextRayLookup;
 
@@ -71,6 +75,7 @@ namespace PicoBridge.UI
             ConfigureOpacityControl();
             ConfigureCollapseControl();
             ConfigureFollowControl();
+            ConfigureRecordControl();
             ApplyCollapseState();
         }
 
@@ -98,7 +103,8 @@ namespace PicoBridge.UI
                 view.collapseButton.onClick.RemoveListener(ToggleCollapsed);
             if (_followButton != null)
                 _followButton.onClick.RemoveListener(ToggleFollowHead);
-
+            if (_recordButton != null)
+                _recordButton.onClick.RemoveListener(ToggleRecording);
         }
 
         private void Update()
@@ -109,6 +115,7 @@ namespace PicoBridge.UI
             EnableAutomaticTrackingStreams();
             UpdateAutomaticCameraPreview();
             UpdateFollowButtonHover();
+            RefreshRecordButton();
 
             _refreshTimer += Time.deltaTime;
             if (_refreshTimer < refreshInterval)
@@ -328,15 +335,69 @@ namespace PicoBridge.UI
 
             _follower.FollowHeadGaze = PlayerPrefs.GetInt(FollowHeadPrefKey, 0) != 0;
 
+            _followButton = CreateBadgeButton("FollowHeadBadge", 1f, out _followLabel);
+            _followButton.onClick.AddListener(ToggleFollowHead);
+            RefreshFollowLabel();
+        }
+
+        /// <summary>
+        /// A "Record" button left of the collapse button, the mirror image of Fixed / Follow:
+        /// records what the wearer sees (ScreenRecorder). Red with the running time while recording.
+        /// </summary>
+        private void ConfigureRecordControl()
+        {
+            if (view == null || view.collapseButton == null)
+                return;
+            _recorder = gameObject.AddComponent<ScreenRecorder>();
+            _recordButton = CreateBadgeButton("RecordBadge", -1f, out _recordLabel);
+            _recordIdleColor = _recordButton.image.color;
+            _recordButton.onClick.AddListener(ToggleRecording);
+            RefreshRecordButton();
+        }
+
+        private void ToggleRecording()
+        {
+            _recorder.Toggle();
+            RefreshRecordButton();
+        }
+
+        private void RefreshRecordButton()
+        {
+            if (_recordButton == null)
+                return;
+
+            string text;
+            switch (_recorder.State)
+            {
+                case ScreenRecorder.RecordState.Starting: text = "Start..."; break;
+                case ScreenRecorder.RecordState.Recording:
+                    int seconds = Mathf.FloorToInt(_recorder.Seconds);
+                    text = $"REC {seconds / 60}:{seconds % 60:00}";
+                    break;
+                case ScreenRecorder.RecordState.Stopping: text = "Saving..."; break;
+                case ScreenRecorder.RecordState.Failed: text = "Failed"; break;
+                default: text = "Record"; break;
+            }
+            if (_recordLabel.text != text)
+                _recordLabel.text = text;
+            bool red = _recorder.State == ScreenRecorder.RecordState.Recording
+                       || _recorder.State == ScreenRecorder.RecordState.Stopping;
+            _recordButton.image.color = red ? DisconnectedColor : _recordIdleColor;
+        }
+
+        /// <summary>A text button beside the collapse button (a copy of it), right (side 1) or
+        /// left (side -1) of it at the same distance.</summary>
+        private Button CreateBadgeButton(string name, float side, out TMP_Text label)
+        {
             var badge = (RectTransform)view.collapseButton.transform;
             var copy = Instantiate(badge.gameObject, badge.parent, false);
-            copy.name = "FollowHeadBadge";
+            copy.name = name;
             foreach (Transform child in copy.transform)
                 Destroy(child.gameObject);  // the collapse arrow
             var rect = (RectTransform)copy.transform;
             rect.sizeDelta = FollowButtonSize;
             float offset = (badge.sizeDelta.x + FollowButtonSize.x) * 0.5f + FollowButtonGap;
-            rect.anchoredPosition = badge.anchoredPosition + new Vector2(offset, 0f);
+            rect.anchoredPosition = badge.anchoredPosition + new Vector2(side * offset, 0f);
 
             var labelGo = new GameObject("Label", typeof(RectTransform));
             labelGo.layer = copy.layer;
@@ -346,26 +407,26 @@ namespace PicoBridge.UI
             labelRect.anchorMax = Vector2.one;
             labelRect.offsetMin = Vector2.zero;
             labelRect.offsetMax = Vector2.zero;
-            _followLabel = labelGo.AddComponent<TextMeshProUGUI>();
+            label = labelGo.AddComponent<TextMeshProUGUI>();
             if (view.endpointText != null)
             {
-                _followLabel.font = view.endpointText.font;
-                _followLabel.fontSharedMaterial = view.endpointText.fontSharedMaterial;
+                label.font = view.endpointText.font;
+                label.fontSharedMaterial = view.endpointText.fontSharedMaterial;
             }
-            _followLabel.fontSize = 18f;
-            _followLabel.fontStyle = FontStyles.Bold;
-            _followLabel.alignment = TextAlignmentOptions.Center;
-            _followLabel.color = TextColor;
-            _followLabel.raycastTarget = false;
+            label.fontSize = 18f;
+            label.fontStyle = FontStyles.Bold;
+            label.alignment = TextAlignmentOptions.Center;
+            label.color = TextColor;
+            label.enableWordWrapping = false;
+            label.raycastTarget = false;
 
-            _followButton = copy.GetComponent<Button>();
-            _followButton.onClick = new Button.ButtonClickedEvent();
-            _followButton.onClick.AddListener(ToggleFollowHead);
-            RefreshFollowLabel();
+            var button = copy.GetComponent<Button>();
+            button.onClick = new Button.ButtonClickedEvent();
+            return button;
         }
 
         /// <summary>
-        /// Which controller's ray rests on the Fixed / Follow button (UiHover, sent with that
+        /// Which controller's ray rests on the Fixed / Follow or the Record button (UiHover, sent with that
         /// controller's tracking data): the PC then ignores that controller for teleop, so aiming
         /// at and clicking the button only works the button. A hand's ray counts on every control
         /// of the panel: its click is a pinch, which would also move the gripper.
@@ -380,7 +441,6 @@ namespace PicoBridge.UI
                     _rays = FindObjectsOfType<XRRayInteractor>(true);  // hand rays are off until tracked
                     _nextRayLookup = Time.unscaledTime + 1f;
                 }
-                var button = _followButton.transform;
                 foreach (var ray in _rays)
                 {
                     if (ray == null || !ray.isActiveAndEnabled)
@@ -395,7 +455,8 @@ namespace PicoBridge.UI
                         else rightHand = true;
                         continue;
                     }
-                    if (!hit.gameObject.transform.IsChildOf(button))
+                    if (!hit.gameObject.transform.IsChildOf(_followButton.transform) &&
+                        (_recordButton == null || !hit.gameObject.transform.IsChildOf(_recordButton.transform)))
                         continue;
                     switch (UiHover.SideOf(ray.transform))
                     {
