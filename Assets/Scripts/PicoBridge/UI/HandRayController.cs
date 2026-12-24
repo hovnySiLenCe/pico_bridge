@@ -9,13 +9,28 @@ namespace PicoBridge.UI
     /// Points a tracked hand's ray at the panel: pose and pinch come from the PICO aim state, an
     /// index pinch is the UI press (what the front trigger is for a controller). The ray itself is
     /// a copy of that side's controller ray, so it looks and behaves the same. It shows only while
-    /// the hand is tracked and the system says its aim ray is valid.
+    /// the hand is tracked and the system says its aim ray is valid, and not while the PC has
+    /// switched the hand rays off (the hands are driving the robot arms).
     /// </summary>
     public class HandRayController : XRBaseController
     {
         /// <summary>The aim ray may drop out this long (the pinch itself disturbs it) before the
         /// ray is hidden and a press let go.</summary>
         private const float AimGraceSeconds = 0.15f;
+
+        /// <summary>The PC repeats "off" every 2 s; without it the rays come back after this long.</summary>
+        private const float SwitchedOffSeconds = 6f;
+
+        private static float _offUntil = float.NegativeInfinity;
+
+        /// <summary>Whether the hands' rays may work the panel now.</summary>
+        public static bool RaysAllowed => Time.unscaledTime >= _offUntil;
+
+        /// <summary>PC -> hand rays on / off (function HandRays).</summary>
+        public static void AllowRays(bool allowed)
+        {
+            _offUntil = allowed ? float.NegativeInfinity : Time.unscaledTime + SwitchedOffSeconds;
+        }
 
         public struct Aim
         {
@@ -104,7 +119,7 @@ namespace PicoBridge.UI
                 _aim = aim;
                 _lastValidTime = Time.unscaledTime;
             }
-            bool shown = Time.unscaledTime - _lastValidTime <= AimGraceSeconds;
+            bool shown = RaysAllowed && Time.unscaledTime - _lastValidTime <= AimGraceSeconds;
             if (shown && !_shown)
                 _ignorePinch = true;
             _shown = shown;

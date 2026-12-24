@@ -74,6 +74,7 @@ namespace PicoBridge
             _tcp.OnDisconnected += () =>
             {
                 Debug.Log("[PicoBridge] Disconnected");
+                PicoBridge.UI.HandRayController.AllowRays(true);
                 _autoConnected = false;
             };
             _tcp.OnFunctionReceived += OnFunction;
@@ -252,6 +253,12 @@ namespace PicoBridge
             if (functionName == "ControlsHelp")
             {
                 _hud?.ShowControls(ExtractString(json, "items"));
+                return;
+            }
+            if (functionName == "HandRays")
+            {
+                // {"functionName": "HandRays", "value": {"enabled": false}}: the hands drive the arms
+                PicoBridge.UI.HandRayController.AllowRays(ExtractBool(json, "enabled") ?? true);
                 return;
             }
             if (functionName == "PanelLayout")
